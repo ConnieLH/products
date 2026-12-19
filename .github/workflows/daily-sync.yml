@@ -1,0 +1,140 @@
+name: 同步阳光产品并部署（手动）
+
+on:
+  # 2026-12-18 实测海外节点访问 www.sinosig.com 无法加载披露表格（返回 HTTP 405 / 超时），
+  # 已关闭每日定时以免空跑报错。
+  # 日常在可访问国内网络的本机按需运行 `python scripts/sync_sunshine.py` 后 git push 即可（由 deploy-pages.yml 自动发布）。
+  # schedule:
+  #   - cron: "23 0 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "同步模式（auto=日常增量/周日在售/每月1日全量）"
+        type: choice
+        default: "auto"
+        options:
+          - auto
+          - incremental
+          - on-sale
+          - full
+      parse_pdfs:
+        description: "本次最多解析多少个新在售产品 PDF（0=跳过，建议 ≤5）"
+        required: false
+        default: "3"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-and-sync"
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      changed: ${{ steps.commit.outputs.changed }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 配置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: scripts/requirements.txt
+
+      - name: 安装依赖与 Chromium
+        run: |
+          pip install -r scripts/requirements.txt
+          playwright install chromium --with-deps
+
+      - name: 计算本次同步模式（分层降频）
+        id: plan
+        run: |
+          INPUT_MODE="${{ inputs.mode || 'auto' }}"
+          PDF_LIMIT="${{ inputs.parse_pdfs || '3' }}"
+          if [ "$INPUT_MODE" = "auto" ]; then
+            DOM=$(TZ=Asia/Shanghai date +%d)
+            DOW=$(TZ=Asia/Shanghai date +%u)
+            if [ "$DOM" = "01" ]; then
+              MODE="full"
+              MIN_D="5"
+              MAX_D="10"
+              PDF_LIMIT="5"
+            elif [ "$DOW" = "7" ]; then
+              MODE="on-sale"
+              MIN_D="4"
+              MAX_D="9"
+              PDF_LIMIT="5"
+            else
+              MODE="incremental"
+              MIN_D="4"
+              MAX_D="9"
+            fi
+          else
+            MODE="$INPUT_MODE"
+            if [ "$MODE" = "full" ]; then
+              MIN_D="5"
+              MAX_D="10"
+            else
+              MIN_D="4"
+              MAX_D="9"
+            fi
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "min_delay=$MIN_D" >> "$GITHUB_OUTPUT"
+          echo "max_delay=$MAX_D" >> "$GITHUB_OUTPUT"
+          echo "parse_pdfs=$PDF_LIMIT" >> "$GITHUB_OUTPUT"
+          echo "Planned sync: mode=$MODE delay=${MIN_D}-${MAX_D}s parse_pdfs=$PDF_LIMIT"
+
+      - name: 低频同步阳光人寿公开披露产品
+        run: |
+          python scripts/sync_sunshine.py \
+            --mode "${{ steps.plan.outputs.mode }}" \
+            --min-delay "${{ steps.plan.outputs.min_delay }}" \
+            --max-delay "${{ steps.plan.outputs.max_delay }}" \
+            --parse-pdfs "${{ steps.plan.outputs.parse_pdfs }}"
+
+      - name: 提交并推送变更
+        id: commit
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/data/companies/sunshine.js src/data/meta.js index.html
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git commit -m "chore(data): 自动同步阳光人寿产品披露 [${{ steps.plan.outputs.mode }}] ($(TZ=Asia/Shanghai date +%Y-%m-%d))"
+          git push
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 检出最新代码
+        uses: actions/checkout@v4
+      - name: 配置 GitHub Pages
+        uses: actions/configure-pages@v5
+      - name: 打包静态站点
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "."
+      - name: 发布到 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
